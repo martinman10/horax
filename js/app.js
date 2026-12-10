@@ -5,7 +5,9 @@ const STORAGE_KEY = 'xtraspilar_v22'; // no cambiar: es la clave donde ya hay da
 const DEBUG = false; // ← poné true solo si querés ver el overlay de depuración
 
 // Esta cuenta siempre entra como admin (ve todos los locales). Cualquier otra
-// cuenta que inicie sesión por primera vez se da de alta sola como "encargada".
+// cuenta que inicie sesión por primera vez queda en estado "pending" (en espera)
+// hasta que un admin la apruebe. Sin aprobación no entra a la app.
+// Las cuentas que ya existían sin campo "status" se consideran aprobadas.
 const ADMIN_EMAIL = 'martinmaneiro6@gmail.com';
 
 // Guardamos cómo es la tarjeta de login apenas arranca la página (con el botón
@@ -364,9 +366,9 @@ async function handleSignedIn(user) {
     let data = null;
     try {
         const snap = await getDocCacheFirst(ref, fresh => {
-            // si en la nube cambió el rol o el local desde la última vez, se recarga una sola vez para tomar lo nuevo
+            // si en la nube cambió el rol, el local o el estado de aprobación desde la última vez, se recarga una sola vez para tomar lo nuevo
             const f = fresh.exists ? (fresh.data() || {}) : null;
-            if (f && ((f.role || null) !== ((data && data.role) || null) || (f.localId || null) !== ((data && data.localId) || null))) {
+            if (data && f && ((f.role || null) !== ((data && data.role) || null) || (f.localId || null) !== ((data && data.localId) || null) || (f.status || null) !== ((data && data.status) || null))) {
                 try { if (sessionStorage.getItem('horax_fresh_reload')) return; sessionStorage.setItem('horax_fresh_reload', '1'); } catch (_) {}
                 location.reload();
             }
@@ -383,6 +385,13 @@ async function handleSignedIn(user) {
         // Primera vez que esta cuenta inicia sesión: se da de alta sola.
         showLoading(false);
         showOnboardingScreen(user);
+        return;
+    }
+
+    if (data.status === 'pending') {
+        // En espera de aprobación: no entra a la app.
+        showLoading(false);
+        showPendingScreen(user);
         return;
     }
 
@@ -457,6 +466,29 @@ function showNoLocalScreen(email, isConnError, customMsg) {
     showLoginScreen(true);
 }
 
+// Cuenta nueva en espera: un admin tiene que aprobarla. No entra a la app.
+// Muestra el aviso de espera y queda escuchando: si el admin la aprueba
+// (o la rechaza) mientras esta pantalla está abierta, se recarga sola.
+function showPendingScreen(user) {
+    const card = document.querySelector('#loginScreen .login-card');
+    if (!card) return;
+    card.innerHTML = `
+        <div class="logo"><i class="fas fa-hourglass-half"></i></div>
+        <h1>HORAX</h1>
+        <p>Tu solicitud quedó en espera.<br>Un admin tiene que aprobar tu acceso para que puedas entrar.</p>
+        <button id="pendingCheckBtn" class="btn-submit"><i class="fas fa-rotate-right"></i> Revisar si ya me aprobaron</button>
+        <button id="pendingLogoutBtn" class="btn-secondary">Cerrar sesión</button>`;
+    document.getElementById('pendingCheckBtn').addEventListener('click', () => location.reload());
+    document.getElementById('pendingLogoutBtn').addEventListener('click', () => auth.signOut());
+    showLoginScreen(true);
+    if (userDocUnsubscribe) { userDocUnsubscribe(); userDocUnsubscribe = null; }
+    userDocUnsubscribe = userDocRef(user.uid).onSnapshot(doc => {
+        if (!doc.exists) { location.reload(); return; }
+        const d = doc.data() || {};
+        if (d.status && d.status !== 'pending') location.reload();
+    }, () => {});
+}
+
 // Cuenta que inicia sesión con Google por primera vez: le pedimos nombre
 // (y local, si no es la admin) y creamos su usuario en Firebase solos,
 // sin que nadie tenga que cargarla a mano.
@@ -508,7 +540,7 @@ async function showOnboardingScreen(user) {
         <h1>HORAX</h1>
         <p>${isAdmin
             ? 'Bienvenido. Completá tu nombre para empezar.'
-            : 'Es tu primera vez acá. Contanos tu nombre y en qué local trabajás.'}</p>
+            : 'Es tu primera vez acá. Contanos tu nombre y en qué local trabajás. Tu acceso va a quedar en espera hasta que un admin lo apruebe.'}</p>
         <div class="form-group">
             <label>Nombre</label>
             <input type="text" id="onbFirstName" placeholder="Ej: Karla" value="${guessFirst}" />
@@ -523,7 +555,7 @@ async function showOnboardingScreen(user) {
             <select id="onbLocal">${localOptions}</select>
         </div>`}
         <p id="onbError" class="login-error" style="display:none;"></p>
-        <button id="onbSaveBtn" class="btn-submit"><i class="fas fa-check"></i> Empezar</button>
+        <button id="onbSaveBtn" class="btn-submit"><i class="fas fa-check"></i> ${isAdmin ? 'Empezar' : 'Enviar solicitud'}</button>
         <button id="onbLogoutBtn" class="btn-secondary">Cerrar sesión</button>`;
 
     document.getElementById('onbLogoutBtn').addEventListener('click', () => auth.signOut());
@@ -550,6 +582,7 @@ async function showOnboardingScreen(user) {
         const payload = {
             email: user.email || null,
             role: isAdmin ? 'admin' : 'encargada',
+            status: isAdmin ? 'approved' : 'pending',
             profile: { firstName, lastName, themeColor: THEME_DEFAULT }
         };
         if (!isAdmin) payload.localId = localId;
@@ -693,25 +726,37 @@ function renderAdminUsersList() {
         list.innerHTML = `<div class="empty-state"><i class="fas fa-user-slash"></i><p>No hay usuarios cargados todavía</p></div>`;
         return;
     }
-    const sorted = [...visibleUsers].sort((a, b) => (a.email || '').localeCompare(b.email || '', 'es'));
+    const sorted = [...visibleUsers].sort((a, b) => ((b.status === 'pending') - (a.status === 'pending')) || (a.email || '').localeCompare(b.email || '', 'es'));
     list.innerHTML = sorted.map(u => {
         const name = (u.profile && [u.profile.firstName, u.profile.lastName].filter(Boolean).join(' ').trim()) || '(sin nombre)';
         const isSelf = currentUser && u.uid === currentUser.uid;
+        const isPending = u.status === 'pending';
         return `<div class="admin-user-card">
             <div class="admin-user-info">
                 <p class="admin-user-name">${escapeHtml(name)}${isSelf ? ' <span class="admin-you-tag">(vos)</span>' : ''}</p>
                 <p class="admin-user-email">${escapeHtml(u.email || '—')}</p>
                 <div class="admin-user-badges">
+                    ${isPending ? `<span class="badge" style="background:#FEF3C7;color:#92400E;">En espera</span>` : ''}
                     <span class="badge ${u.role === 'admin' ? 'badge-admin' : 'badge-encargada'}">${ROLE_LABEL[u.role] || u.role || '—'}</span>
                     ${u.role === 'encargada' ? `<span class="badge badge-local">${escapeHtml(localNameById(u.localId))}</span>` : ''}
                 </div>
             </div>
-            ${isSelf ? '' : `<div class="admin-user-actions">
+            ${isSelf ? '' : (isPending ? `<div class="admin-user-actions">
+                <button class="sd-btn sd-ok admin-approve-btn" data-uid="${u.uid}" title="Aprobar acceso"><i class="fas fa-check"></i></button>
+                <button class="sd-btn sd-delete admin-reject-btn" data-uid="${u.uid}" title="Rechazar acceso"><i class="fas fa-xmark"></i></button>
+                <button class="sd-btn sd-edit admin-edit-btn" data-uid="${u.uid}" title="Editar acceso"><i class="fas fa-pen"></i></button>
+            </div>` : `<div class="admin-user-actions">
                 <button class="sd-btn sd-edit admin-edit-btn" data-uid="${u.uid}" title="Editar acceso"><i class="fas fa-pen"></i></button>
                 <button class="sd-btn sd-delete admin-delete-user-btn" data-uid="${u.uid}" title="Eliminar cuenta"><i class="fas fa-trash-alt"></i></button>
-            </div>`}
+            </div>`)}
         </div>`;
     }).join('');
+    list.querySelectorAll('.admin-approve-btn').forEach(btn => {
+        btn.addEventListener('click', () => approveUserFromAdmin(btn.dataset.uid));
+    });
+    list.querySelectorAll('.admin-reject-btn').forEach(btn => {
+        btn.addEventListener('click', () => rejectUserFromAdmin(btn.dataset.uid));
+    });
     list.querySelectorAll('.admin-edit-btn').forEach(btn => {
         btn.addEventListener('click', () => openEditUserModal(btn.dataset.uid));
     });
@@ -748,6 +793,49 @@ async function deleteUserFromAdmin(uid) {
     } catch (err) {
         console.error('[HORAX] Error eliminando la cuenta:', err);
         showToast('No se pudo eliminar la cuenta');
+    }
+}
+
+// Aprobar una cuenta en espera: pasa a poder entrar a la app.
+async function approveUserFromAdmin(uid) {
+    const u = adminUsers.find(x => x.uid === uid);
+    if (!u) return;
+    const name = (u.profile && [u.profile.firstName, u.profile.lastName].filter(Boolean).join(' ').trim()) || u.email || 'esta cuenta';
+    try {
+        await userDocRef(uid).update({ status: 'approved' });
+        const idx = adminUsers.findIndex(x => x.uid === uid);
+        if (idx !== -1) adminUsers[idx] = { ...adminUsers[idx], status: 'approved' };
+        renderAdminUsersList();
+        showToast(`Acceso aprobado para ${name}`);
+    } catch (err) {
+        console.error('[HORAX] Error aprobando la cuenta:', err);
+        showToast('No se pudo aprobar la cuenta');
+    }
+}
+
+// Rechazar una cuenta en espera: se borra su solicitud, no entra.
+// Si vuelve a iniciar sesión, le vuelve a pedir nombre y local y queda en espera de nuevo.
+async function rejectUserFromAdmin(uid) {
+    const u = adminUsers.find(x => x.uid === uid);
+    if (!u) return;
+    if (currentUser && uid === currentUser.uid) return;
+    const name = (u.profile && [u.profile.firstName, u.profile.lastName].filter(Boolean).join(' ').trim()) || u.email || 'esta cuenta';
+    const ok = await showConfirm({
+        title: '¿Rechazar esta solicitud?',
+        message: `${name} (${u.email || 'sin mail'}) no va a poder entrar y su solicitud se va a borrar. Si vuelve a iniciar sesión, va a tener que pedir acceso de nuevo.`,
+        okText: 'Rechazar',
+        cancelText: 'Cancelar',
+        danger: true
+    });
+    if (!ok) return;
+    try {
+        await userDocRef(uid).delete();
+        adminUsers = adminUsers.filter(x => x.uid !== uid);
+        renderAdminUsersList();
+        showToast(`Solicitud de ${name} rechazada`);
+    } catch (err) {
+        console.error('[HORAX] Error rechazando la cuenta:', err);
+        showToast('No se pudo rechazar la solicitud');
     }
 }
 
@@ -1045,12 +1133,12 @@ async function saveEditUserFromModal() {
     const saveBtn = document.getElementById('editUserSaveBtn');
     saveBtn.disabled = true;
     try {
-        const payload = { role: newRole };
+        const payload = { role: newRole, status: 'approved' }; // editar el acceso también aprueba a quien estaba en espera
         if (newRole === 'encargada') payload.localId = newLocalId;
         else payload.localId = firebase.firestore.FieldValue.delete();
         await userDocRef(editingUserUid).update(payload);
         const idx = adminUsers.findIndex(x => x.uid === editingUserUid);
-        if (idx !== -1) adminUsers[idx] = { ...adminUsers[idx], role: newRole, localId: newRole === 'encargada' ? newLocalId : null };
+        if (idx !== -1) adminUsers[idx] = { ...adminUsers[idx], role: newRole, localId: newRole === 'encargada' ? newLocalId : null, status: 'approved' };
         renderAdminUsersList();
         closeEditUserModal();
         showToast('Acceso actualizado');
