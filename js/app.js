@@ -3448,8 +3448,22 @@ function extractEntriesFromSource(rawItems, imageData, colorScale, geomScale, ba
         dbg.cols += colRanges.length;
 
         const firstColLeft = colRanges[0].left;
+        // ★ CORREGIDO (semana 14-20): no usar firstColLeft para la columna de horas.
+        // firstColLeft se calcula como centro del primer encabezado menos la mitad
+        // de la distancia al segundo encabezado. En la semana 14-20 el texto
+        // "MARTES 15" está corrido a la derecha dentro de su columna (centro del
+        // texto 250, centro de la columna 235), así que la distancia LUN-MAR
+        // (117,6) sobreestima el ancho real de la columna y firstColLeft queda
+        // en 73,7, a la IZQUIERDA de la columna de horas (77-88). El filtro viejo
+        // descartaba las 24 horas de esa semana, uniqueRows quedaba vacío y,
+        // como en PDF no hay respaldo sintético, la semana entera se caía:
+        // la preview arrancaba el 21/12 en vez del 14/12.
+        // La columna de horas siempre termina antes del centro del primer
+        // encabezado (el encabezado está dentro de su columna), así que usar
+        // ese centro como límite es correcto para las 3 semanas y para fotos.
+        const firstHeaderX = groupSorted[0].x;
         const timeWords = words.filter(w => {
-            if (w.x + w.width > firstColLeft - 5 * geomScale) return false;
+            if (w.x + w.width > firstHeaderX) return false;
             if (w.y < weekContentTop || w.y > weekBottomY) return false;
             return /^\d{1,2}:\d{2}/.test(w.str);
         });
