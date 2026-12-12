@@ -3574,6 +3574,91 @@ function overflowExtrasFromRegularCells(cells) {
 }
 
 // ============================================================
+//  MES DE UN PDF
+//  El mes NO se saca ciegamente de cualquier palabra de mes que aparezca en el
+//  PDF (una celda con "octubre" suelta lo mandaba todo a octubre). Se usa, en orden:
+//   1) el mes del nombre del archivo (ej. "HORARIOS 2026 - DICIEMBRE ...")
+//   2) un mes escrito dentro del PDF, solo si es UNO solo (si hay varios, se ignora)
+//   3) el mes de hoy
+//  Y se comprueba con el primer día de la grilla ("LUNES 14"): el día de la semana
+//  tiene que coincidir con el mes elegido. Si no coincide, se prueba con el siguiente
+//  y, si ninguno coincide, con el mes más cercano a hoy donde sí coincide.
+// ============================================================
+const WEEKDAY_NUM = { lunes: 1, martes: 2, miercoles: 3, jueves: 4, viernes: 5, sabado: 6, domingo: 0 };
+
+function monthFromFileName(name) {
+    const n = normalizeText(String(name || ''));
+    let best = null, bestPos = Infinity;
+    for (const k of Object.keys(MONTH_MAP)) {
+        const pos = n.indexOf(k);
+        if (pos !== -1 && pos < bestPos) { best = MONTH_MAP[k]; bestPos = pos; }
+    }
+    return best;
+}
+
+function singleMonthInTexts(items) {
+    const found = new Set();
+    for (const it of items) {
+        const s = normalizeText(String(it.str || ''));
+        for (const k of Object.keys(MONTH_MAP)) if (s.includes(k)) found.add(MONTH_MAP[k]);
+    }
+    return found.size === 1 ? Array.from(found)[0] : null;
+}
+
+// Primer encabezado de día de la página (el de más arriba y más a la izquierda): { day, wd }
+function firstDayHeader(items) {
+    const heads = [];
+    for (const it of items) {
+        const t = normalizeText(String(it.str || '')).trim();
+        const m = t.match(/^(lunes|martes|miercoles|jueves|viernes|sabado|domingo)\s*(\d{1,2})?$/);
+        if (!m) continue;
+        let day = m[2] ? parseInt(m[2], 10) : null;
+        if (day === null) {
+            // el número puede venir en otro fragmento, justo a la derecha
+            let nearest = null;
+            for (const o of items) {
+                if (!/^\d{1,2}$/.test(String(o.str || '').trim())) continue;
+                if (Math.abs(o.y - it.y) > 6 || o.x < it.x) continue;
+                if (!nearest || o.x < nearest.x) nearest = o;
+            }
+            if (nearest) day = parseInt(String(nearest.str).trim(), 10);
+        }
+        if (day !== null && day >= 1 && day <= 31) heads.push({ day, wd: WEEKDAY_NUM[m[1]], x: it.x, y: it.y });
+    }
+    if (heads.length === 0) return null;
+    heads.sort((a, b) => a.y - b.y || a.x - b.x);
+    return heads[0];
+}
+
+// ¿Ese día de la semana coincide con ese número en ese mes? (misma regla que usa el lector:
+// si el primer día de la grilla es mayor a 20, es del mes anterior al "base")
+function headerFitsMonth(h, baseMonth, year) {
+    let m = baseMonth, y = year;
+    if (h.day > 20) { m = baseMonth - 1; if (m < 0) { m = 11; y--; } }
+    const d = new Date(y, m, h.day);
+    return d.getMonth() === m && d.getDay() === h.wd;
+}
+
+function pickPdfBaseMonth(items, file, year) {
+    const candidates = [];
+    const add = m => { if (m !== null && m !== undefined && !candidates.includes(m)) candidates.push(m); };
+    add(monthFromFileName(file && file.name));
+    add(singleMonthInTexts(items));
+    add(hoyMVD().month);
+
+    const head = firstDayHeader(items);
+    if (!head) return candidates[0];
+    for (const m of candidates) if (headerFitsMonth(head, m, year)) return m;
+    // ningún candidato coincide: el mes más cercano a hoy donde ese día de la semana sí coincide
+    let best = null;
+    for (let m = 0; m < 12; m++) {
+        if (!headerFitsMonth(head, m, year)) continue;
+        if (best === null || Math.abs(m - hoyMVD().month) < Math.abs(best - hoyMVD().month)) best = m;
+    }
+    return best !== null ? best : candidates[0];
+}
+
+// ============================================================
 //  PARSER PRINCIPAL (PDF)
 // ============================================================
 async function parsePdfFile(file) {
@@ -3615,8 +3700,7 @@ async function parsePdfFile(file) {
                 const SCALE = 2;
                 const rendered = await renderPageToImageData(page, SCALE);
 
-                const detectedMonthName = detectMonthFromTexts(items);
-                const baseMonth = MONTH_MAP[detectedMonthName] ?? hoyMVD().month;
+                const baseMonth = pickPdfBaseMonth(items, file, globalYear);
 
                 const monthState = { lastGlobalDay, globalMonth, globalYear };
                 const result = extractEntriesFromSource(
@@ -4088,7 +4172,8 @@ function showPdfPreview(entries) {
     document.getElementById('pdfStats').innerHTML = `
         <span><strong>${total}</strong> extras</span>
         <span><strong>${peopleList.length}</strong> personas</span>
-        <span><strong>${new Set(entries.map(e => e.date)).size}</strong> días</span>`;
+        <span><strong>${new Set(entries.map(e => e.date)).size}</strong> días</span>
+        ${entries.length ? `<span>Del <strong>${fmtDM(entries.map(e => e.date).sort()[0])}</strong> al <strong>${fmtDM(entries.map(e => e.date).sort().slice(-1)[0])}</strong></span>` : ''}`;
 
     document.getElementById('pdfPeopleChips').innerHTML = peopleList
         .map(p => { const c = getEmployeeColor(p); return `<span class="person-chip" style="background:${c};color:${onColorFor(c)};">${escapeHtml(p)}</span>`; })
