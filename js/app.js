@@ -2795,6 +2795,91 @@ function clusterByY(items, tolerance) {
 // prácticamente nunca se activaba en fotos (todo quedaba 3-5x más chico
 // de lo necesario). Ahora los umbrales se escalan con geomScale, igual
 // que el resto de los "números mágicos" del parser.
+// ============================================================
+//  ★ CORREGIDO (BRE MOR 26/12): no fusionar dos personas distintas
+//  El PDF (export de Excel) pone las sub-columnas pegadas, sin espacio:
+//  "BRE MOR" termina en x 642,2 y "MEL MEN" arranca en x 642,2 (gap 0).
+//  La fusión vieja los unía en "BRE MOR MEL MEN", se quedaba solo con
+//  el primer nombre (BRE MOR) y muestreaba el fondo sobre la caja
+//  fusionada (13,1 pt, cubre bordó + gris). Como el gris de MEL MEN
+//  ganaba el muestreo, BRE MOR quedaba marcado como extra aunque su
+//  celda es bordó (turno normal).
+//  El PDF no está mal: las celdas pegadas son normales en un export.
+//  Lo que estaba mal era fusionar sin mirar si ya hay un nombre completo.
+//  Regla nueva, sin depender del ancho en px (sirve para PDF y para foto):
+//  un nombre acá tiene como máximo 2 tokens ("BRE MOR", "MEL MEN",
+//  "ROM LEO"). Nunca fusionar si la suma de tokens pasa de 2, si alguno
+//  de los dos lados ya es un nombre completo, o si se repite el primer
+//  token (misma persona en la fila/columna de al lado, ej. "PILAR"+"PILAR"
+//  que antes daba "PILAR PILAR").
+//  Si un lado tiene 0 tokens de nombre (ej. "17:15"), sí se fusiona:
+//  es la hora pegada al nombre, no otra persona.
+// ============================================================
+// Tokens "de nombre" para la fusión: palabras en mayúsculas. Cuenta
+// también DES y otras etiquetas, porque ocupan una celda distinta y
+// tampoco se tienen que fusionar con la de al lado.
+function mergeNameTokens(str) {
+    const toks = [];
+    for (const raw of String(str || '').split(/[\s,;\/]+/)) {
+        const bare = raw.replace(/[.,;:!?]+$/, '').replace(/^[.,;:!?]+/, '');
+        if (!bare) continue;
+        if (/^[\d:]/.test(bare)) continue; // hora o número, no es nombre
+        if (/^[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ.]*$/.test(bare)) toks.push(bare);
+    }
+    return toks;
+}
+function canMergeNameFragments(aStr, bStr) {
+    const a = mergeNameTokens(aStr);
+    const b = mergeNameTokens(bStr);
+    if (a.length === 0 || b.length === 0) return true; // hora/número pegado al nombre
+    if (a.length + b.length > 2) return false; // dos nombres completos: "BRE MOR"+"MEL MEN"
+    if (a.length >= 2 || b.length >= 2) return false; // un lado ya es nombre completo
+    if (a[0] === b[0]) return false; // misma persona: "PILAR"+"PILAR"
+    if (a[a.length - 1] === b[0]) return false; // token repetido en el borde
+    return true;
+}
+// Red de seguridad: si igual llega un fragmento con más de un nombre
+// (porque pdf.js ya lo entregó así, sin pasar por la fusión), partirlo
+// en nombres de a 2, repartiendo el ancho en proporción a los caracteres.
+// Así "BRE MOR MEL MEN" pasa a ser "BRE MOR" (mitad izquierda, bordó)
+// y "MEL MEN" (mitad derecha, gris), y cada uno se muestrea en su celda.
+// Solo actúa cuando el texto son puros nombres (+ una hora final opcional).
+function splitOverlongNameWords(words) {
+    const out = [];
+    for (const w of words) {
+        const parts = String(w.str || '').trim().split(/\s+/).filter(Boolean);
+        let trailing = null;
+        let nameParts = parts;
+        if (parts.length > 0 && /^\d{1,2}:\d{2}$/.test(parts[parts.length - 1])) {
+            trailing = parts[parts.length - 1];
+            nameParts = parts.slice(0, -1);
+        }
+        const allName = nameParts.length > 0 && nameParts.every(p => {
+            const bare = p.replace(/[.,;:!?]+$/, '');
+            if (!/^[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ.]*$/.test(bare)) return false;
+            if (typeof NAME_STOPWORDS !== 'undefined' && NAME_STOPWORDS.has(bare.replace(/\./g, '').toUpperCase())) return false;
+            return true;
+        });
+        if (!allName || nameParts.length <= 2) { out.push(w); continue; }
+        // El ancho se reparte por los caracteres del NOMBRE (la hora final
+        // cuelga abajo, no al costado, así que no cuenta para el ancho).
+        const totalChars = nameParts.join(' ').length;
+        const totalWidth = w.width || 0;
+        let charPos = 0;
+        for (let i = 0; i < nameParts.length; i += 2) {
+            const chunkTokens = nameParts.slice(i, i + 2);
+            let chunkStr = chunkTokens.join(' ');
+            if (i + 2 >= nameParts.length && trailing) chunkStr += ' ' + trailing;
+            const chunkChars = chunkTokens.join(' ').length;
+            const chunkX = w.x + (totalChars > 0 ? (charPos / totalChars) * totalWidth : 0);
+            const chunkW = totalChars > 0 ? (chunkChars / totalChars) * totalWidth : totalWidth;
+            out.push({ str: chunkStr, x: chunkX, y: w.y, width: chunkW, height: w.height });
+            charPos += chunkChars + 1;
+        }
+    }
+    return out;
+}
+
 function mergeTextFragments(items, geomScale) {
     geomScale = geomScale || 1;
     // Paso 1: fusión horizontal, SOLO fragmentos casi pegados
@@ -2810,7 +2895,7 @@ function mergeTextFragments(items, geomScale) {
         group.sort((a, b) => a.x - b.x);
         let current = null;
         for (const it of group) {
-            if (current && (it.x - (current.x + current.width)) <= 1 * geomScale) {
+            if (current && (it.x - (current.x + current.width)) <= 1 * geomScale && canMergeNameFragments(current.str, it.str)) {
                 current.str += ' ' + it.str;
                 current.width = (it.x + it.width) - current.x;
                 current.height = Math.max(current.height, it.height);
@@ -2843,7 +2928,7 @@ function mergeTextFragments(items, geomScale) {
             // partido en 2 líneas — es la MISMA persona en la fila de abajo. Fusionarlos
             // los convertía en 1 sola celda gigante y se perdían las horas de más abajo.
             const sameText = cand.str.trim().toUpperCase() === cur.str.trim().toUpperCase();
-            if (dx <= dxMax && !sameText) {          // misma columna aprox. = 2da línea del mismo nombre
+            if (dx <= dxMax && !sameText && canMergeNameFragments(cur.str, cand.str)) {          // misma columna aprox. = 2da línea del mismo nombre
                 cur = {
                     str: cur.str + ' ' + cand.str,
                     x: Math.min(cur.x, cand.x),
@@ -3293,7 +3378,7 @@ function extractEntriesFromSource(rawItems, imageData, colorScale, geomScale, ba
     const missingGrayCells = [];
     const regularCells = []; // ★ NUEVO: celdas normales (no grises), para la regla de las 8 hs
 
-    const words = mergeTextFragments(rawItems, geomScale);
+    const words = splitOverlongNameWords(mergeTextFragments(rawItems, geomScale));
     const dayHeaders = findDayHeaders(words, 25 * geomScale);
 
     const sortedHeaders = [...dayHeaders].sort((a, b) => a.y - b.y || a.x - b.x);
