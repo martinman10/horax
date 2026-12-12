@@ -3087,29 +3087,48 @@ function sampleTextBackground(imageData, xTopLeft, yTopLeft, w, h, tol) {
     if (x1 - x0 < 2 || y1 - y0 < 2) return null;
 
     const samples = [];
+    // Píxeles oscuros PERO con color fuerte (celdas bordó, azul, verde puro, etc.).
+    // Antes se descartaban como si fueran "tinta del texto", y en una celda oscura
+    // con letra blanca chiquita solo quedaban los bordes de la letra (grisáceos):
+    // la celda se leía como GRIS = hora extra, aunque en realidad era un turno normal.
+    const darkColored = [];
     for (let py = y0; py <= y1; py++) {
         for (let px = x0; px <= x1; px++) {
             const idx = (py * width + px) * 4;
             const r = data[idx], g = data[idx+1], b = data[idx+2];
             const lum = (r + g + b) / 3;
-            if (lum < tol.darkCutoff) continue;
+            if (lum < tol.darkCutoff) {
+                if (Math.max(r, g, b) - Math.min(r, g, b) >= 60) darkColored.push([r, g, b]);
+                continue;
+            }
             if (r > tol.whiteCutoff && g > tol.whiteCutoff && b > tol.whiteCutoff) continue;
             samples.push([r, g, b]);
         }
     }
 
-    if (samples.length < 5) return null;
+    const bucketize = list => {
+        const buckets = new Map();
+        for (const [r, g, b] of list) {
+            const key = `${r >> 4}|${g >> 4}|${b >> 4}`;
+            if (!buckets.has(key)) buckets.set(key, []);
+            buckets.get(key).push([r, g, b]);
+        }
+        let best = null;
+        for (const l of buckets.values()) {
+            if (!best || l.length > best.length) best = l;
+        }
+        return best;
+    };
 
-    const buckets = new Map();
-    for (const [r, g, b] of samples) {
-        const key = `${r >> 4}|${g >> 4}|${b >> 4}`;
-        if (!buckets.has(key)) buckets.set(key, []);
-        buckets.get(key).push([r, g, b]);
+    let bestList = samples.length >= 5 ? bucketize(samples) : null;
+    // Si un único color oscuro y fuerte domina, ese es el fondo real de la celda.
+    const darkBest = darkColored.length >= 8 ? bucketize(darkColored) : null;
+    let samplesCount = samples.length;
+    if (darkBest && darkBest.length >= 8 && (!bestList || darkBest.length >= bestList.length)) {
+        bestList = darkBest;
+        samplesCount = samples.length + darkColored.length;
     }
-    let bestList = null;
-    for (const list of buckets.values()) {
-        if (!bestList || list.length > bestList.length) bestList = list;
-    }
+    if (!bestList) return null;
 
     let rSum = 0, gSum = 0, bSum = 0;
     for (const [r, g, b] of bestList) { rSum += r; gSum += g; bSum += b; }
@@ -3121,7 +3140,7 @@ function sampleTextBackground(imageData, xTopLeft, yTopLeft, w, h, tol) {
     const minC = Math.min(r, g, b);
     const sat = maxC - minC;
     const lum = (r + g + b) / 3;
-    const coverage = bestList.length / samples.length;
+    const coverage = bestList.length / samplesCount;
 
     const isWhite = sat < tol.whiteSatMax && lum > tol.whiteLumMin;
     const isGray = sat <= tol.graySatMax && lum >= tol.grayLumMin && lum <= tol.grayLumMax;
@@ -3129,7 +3148,7 @@ function sampleTextBackground(imageData, xTopLeft, yTopLeft, w, h, tol) {
 
     return {
         r, g, b, sat, lum, coverage,
-        totalSamples: samples.length,
+        totalSamples: samplesCount,
         bucketSize: bestList.length,
         isWhite, isGray, isColor
     };
